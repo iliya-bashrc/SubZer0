@@ -6,6 +6,9 @@
  * never disagrees with the website. Watchlists live in KV under "w:<chat id>"; the 6-hourly snapshot job
  * (scripts/notify_telegram.py) reads them and DMs matches. Groups: admins manage a group watchlist (same "w:<chat>"),
  * and "g:<chat>" marks a group that wants the morning brief (scripts/digest.py forwards the daily channel post there).
+ * Slack: /slack <incoming-webhook URL> stores "s:<chat>" = { u: webhook, a: alert types }; the pipeline scripts
+ * (scripts/notify_slack.py) post the chosen alerts there. Groups: admins only. The URL is a secret: the bot deletes the
+ * message that carried it and never shows it again.
  *
  * Bindings: KV (namespace), BOT_TOKEN (secret), WEBHOOK_SECRET (secret), SITE (plain text), ADMIN_ID (optional),
  * CHANNEL_ID (optional). Automation never posts to the channel: it DMs the owner drafts with 📤 Post / ✕ Skip
@@ -19,6 +22,11 @@ const CHANNEL = 'https://t.me/RootAccessClub';
 const BOT = 'SubZer0Robot';
 const SEV_DOT = { critical: '🔴', high: '🟠', medium: '🟡', low: '🟢' };
 const NUM = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
+const SLACK_RE = /^https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{6,15}\/B[A-Z0-9]{6,15}\/[A-Za-z0-9]{20,40}$/;
+/* alert types a Slack channel can get (keep in sync with KINDS in scripts/notify_slack.py) */
+const SLACK_KINDS = [['p1', '🎯 Patch now'], ['crit', '🔴 New critical'], ['ew', '🚨 Early warnings'], ['daily', '☀️ Daily brief'], ['weekly', '📊 Weekly report']];
+const SLACK_DEFAULT = ['p1', 'ew', 'weekly'];
+const SLACK_HELP = 'https://api.slack.com/messaging/webhooks';
 
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const clip = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s; };
@@ -142,6 +150,7 @@ async function handle(update, env) {
     if (a === 'watch') return send(env, chat, await listView(env, chat, priv));
     if (a === 'top') return send(env, chat, await topView(env, 0, priv));
     if (a === 'week') return send(env, chat, await weekView(env, priv));
+    if (a === 'slack') return send(env, chat, await slackView(env, chat, priv));
     if (a === 'brief' && !priv) return; // "Add to a group" link: the welcome message already covers it
   }
   if (cmd === 'start' || cmd === 'menu') return send(env, chat, await menuView(env, priv));
@@ -149,6 +158,7 @@ async function handle(update, env) {
   if (cmd === 'top') return send(env, chat, await topView(env, 0, priv));
   if (cmd === 'week' || cmd === 'weekly') return send(env, chat, await weekView(env, priv));
   if (cmd === 'daily' || cmd === 'morning' || cmd === 'brief') return daily(env, msg, arg);
+  if (cmd === 'slack') return slack(env, msg, arg, priv);
   if ((cmd === 'watch' || cmd === 'unwatch') && !priv && norm(arg) && !(await isAdmin(env, msg.chat.id, msg.from, msg.sender_chat)))
     return send(env, chat, { text: 'Only group admins can change the group watchlist. Anyone can see it: /list' });
   if (cmd === 'watch') return watch(env, chat, arg, priv);
@@ -168,7 +178,8 @@ async function handle(update, env) {
 }
 
 /* button taps: t:<page> top list · c:<id> CVE card · wk week · l list · m menu · a:/A:<kw> watch · r:<kw> unwatch · s search tip
- * g group brief view · G:on/G:off morning brief (groups) · in groups every change (a A r S M G) is for admins only */
+ * g group brief view · G:on/G:off morning brief (groups) · k Slack view · K:<type>|test|off Slack settings
+ * in groups every change (a A r S M G K) is for admins only */
 async function onTap(q, env) {
   const data = String(q.data || ''), msg = q.message, chat = msg && msg.chat && msg.chat.id;
   const answer = (text, alert) => tg(env, 'answerCallbackQuery', { callback_query_id: q.id, ...(text ? { text, show_alert: !!alert } : {}) });
@@ -183,11 +194,27 @@ async function onTap(q, env) {
     const r = await publish(env, msg, null);
     return answer(r.ok ? '📤 Posted to the channel' : r.why, !r.ok);
   }
-  if (!priv && 'aArSMG'.includes(op) && op && !(await isAdmin(env, chat, q.from))) return answer('Only group admins can change this.', true);
+  if (!priv && 'aArSMGK'.includes(op) && op && !(await isAdmin(env, chat, q.from))) return answer('Only group admins can change this.', true);
   if (op === 'G' && !priv && (rest === 'on' || rest === 'off')) {
     await setBrief(env, chat, rest === 'on', msg.chat.title);
     await answer(rest === 'on' ? '☀️ Morning brief on' : 'Morning brief off');
     return edit(env, msg, await briefView(env, chat));
+  }
+  if (op === 'k') { await answer(); return edit(env, msg, await slackView(env, chat, priv)); }
+  if (op === 'K') {
+    const s = await getSlack(env, chat);
+    if (!s) { await answer('Connect Slack first: /slack <webhook URL>', true); return edit(env, msg, await slackView(env, chat, priv)); }
+    if (rest === 'off') { await env.KV.delete('s:' + chat); await answer('Slack disconnected'); return edit(env, msg, await slackView(env, chat, priv)); }
+    if (rest === 'test') { const r = await slackPost(s.u, slackHello(env, s.a, true)); return answer(r.ok ? '✅ Test message sent to Slack' : 'Slack refused it: ' + r.why, !r.ok); }
+    const kind = SLACK_KINDS.find(([k]) => k === rest);
+    if (kind) {
+      const on = !s.a.includes(rest);
+      s.a = on ? [...s.a, rest] : s.a.filter(x => x !== rest);
+      await env.KV.put('s:' + chat, JSON.stringify({ u: s.u, a: s.a, t: Date.now() }));
+      await answer(`${kind[1]} ${on ? 'on' : 'off'}`);
+      return edit(env, msg, await slackView(env, chat, priv));
+    }
+    return answer();
   }
   if (op === 'c' && CVE_RE.test(rest)) { await answer(); return reply(env, chat, await cveView(env, rest.toUpperCase(), priv)); }
   if (op === 'a' || op === 'A') {
@@ -244,8 +271,10 @@ function helpView(env, priv) {
       '/top — what to patch right now', '/week — this week\'s recap', '/cve <code>CVE-2026-110447</code> — one CVE (or just send the id)',
       '/search <code>nginx</code> — vendor, product or weakness (or just send a word)',
       '/check <code>chrome 150.0.7</code> — is the version you run affected? (or just send name + version)',
-      '/watch <code>nginx</code> — DM me when it gets a patch-now CVE', '/settings — your watchlist: critical too? instant or daily?', '',
-      ...(priv ? [] : ['', '<b>In this group</b>', '/daily — ☀️ morning brief on/off (admins)', '/watch <code>nginx</code> — group watchlist (admins), /list to see it']),
+      '/watch <code>nginx</code> — DM me when it gets a patch-now CVE', '/settings — your watchlist: critical too? instant or daily?',
+      '/slack — get the alerts in a Slack channel too', '',
+      ...(priv ? [] : ['', '<b>In this group</b>', '/daily — ☀️ morning brief on/off (admins)', '/watch <code>nginx</code> — group watchlist (admins), /list to see it',
+        '/slack — send alerts to the team\'s Slack channel (admins)']),
       `In any chat: type <code>@${BOT} CVE-2026-…</code> to share a CVE card.`, `Add me to a group for a ☀️ morning brief: /daily`, `Live alerts: @RootAccessClub · Site: ${env.SITE}`].join('\n'),
     markup: kb([[cb('≡ Menu', 'm', 'primary')]]),
   };
@@ -411,13 +440,13 @@ async function listView(env, chat, priv = true) {
       markup: kb([...k.map(x => [cb(`✕ ${clip(x, 30)}`, 'r:' + x, 'danger')]),
         [cb(on('🎯 Patch now only', 'p1', doc.s), 'S:p1', doc.s === 'p1' ? 'success' : undefined), cb(on('🔴 + Critical', 'crit', doc.s), 'S:crit', doc.s === 'crit' ? 'success' : undefined)],
         [cb(on('⚡ Instant', 'now', doc.m), 'M:now', doc.m === 'now' ? 'success' : undefined), cb(on('🗓 Daily summary', 'daily', doc.m), 'M:daily', doc.m === 'daily' ? 'success' : undefined)],
-        [cb('≡ Menu', 'm')]]) };
+        [cb('💬 Slack alerts', 'k'), cb('≡ Menu', 'm')]]) };
   }
   const h = await hubs(env);
   const pop = h ? h.topics.filter(t => t.term && t.term.length >= 3 && t.term.length <= 40).sort((x, y) => y.n - x.n).slice(0, 6) : [];
   return { text: priv ? '👁 <b>Your watchlist is empty</b>\nPick what you run, or send <code>/watch nginx</code>. You get a DM only when it gets a patch-now CVE.'
     : '👁 <b>The group watchlist is empty</b>\nAdmins: pick what your team runs, or send <code>/watch nginx</code>. The group gets a message only when it gets a patch-now CVE.',
-    markup: kb([...[0, 2, 4].map(i => pop.slice(i, i + 2).map(t => cb(`＋ ${clip(t.name, 20)}`, 'A:' + t.term, 'success'))), [cb('≡ Menu', 'm')]]) };
+    markup: kb([...[0, 2, 4].map(i => pop.slice(i, i + 2).map(t => cb(`＋ ${clip(t.name, 20)}`, 'A:' + t.term, 'success'))), [cb('💬 Slack alerts', 'k'), cb('≡ Menu', 'm')]]) };
 }
 
 async function statsView(env, chat) {
@@ -427,7 +456,7 @@ async function statsView(env, chat) {
   const d = await safe(env, 'api/latest.json');
   const age = d && d.generated_at ? ((Date.now() - Date.parse(d.generated_at)) / 3600000).toFixed(1) : '?';
   return { text: ['📊 <b>SubZer0 bot</b>', `Users: <b>${n(await count('u:'))}</b>`, `Watchlists: <b>${n(await count('w:'))}</b> (groups: ${n(await count('w:-'))})`,
-    `Groups with the morning brief: <b>${n(await count('g:'))}</b>`,
+    `Groups with the morning brief: <b>${n(await count('g:'))}</b>`, `Slack channels: <b>${n(await count('s:'))}</b>`,
     `Errors today: <b>${Number(await env.KV.get('e:' + day)) || 0}</b>`, `Data age: <b>${age} h</b>${Number(age) > 8 ? ' ⚠️ refresh may be stuck' : ''}`].join('\n') };
 }
 
@@ -516,7 +545,7 @@ async function onMember(u, env) {
   if (!chat || (type !== 'group' && type !== 'supergroup')) return;
   const was = (u.old_chat_member || {}).status, now = (u.new_chat_member || {}).status;
   if (now === 'left' || now === 'kicked') { // removed: forget the group
-    for (const k of ['g:', 'w:', 'q:']) { try { await env.KV.delete(k + chat); } catch { /* best effort */ } }
+    for (const k of ['g:', 'w:', 'q:', 's:']) { try { await env.KV.delete(k + chat); } catch { /* best effort */ } }
     return;
   }
   if ((now === 'member' || now === 'administrator') && (was === 'left' || was === 'kicked' || !was)) {
@@ -526,6 +555,72 @@ async function onMember(u, env) {
       '🔎 Anyone: /top · /check <code>openssl 3.0.1</code> · /cve <code>CVE-…</code>', '', 'Live alerts: @RootAccessClub'].join('\n'),
       markup: kb([[cb('☀️ Turn on the morning brief', 'G:on', 'success')], [cb('🎯 Patch now', 't:0', 'danger'), link('📣 Channel', CHANNEL)]]) });
   }
+}
+
+/* ---------- Slack: s:<chat> = { u: incoming-webhook URL, a: alert types } (scripts/notify_slack.py sends them) ---------- */
+async function getSlack(env, chat) {
+  let v = null;
+  try { v = await env.KV.get('s:' + chat, 'json'); } catch { /* treat as not connected */ }
+  if (!v || !SLACK_RE.test(String(v.u || ''))) return null;
+  return { u: v.u, a: Array.isArray(v.a) ? v.a.filter(k => SLACK_KINDS.some(([x]) => x === k)) : SLACK_DEFAULT.slice() };
+}
+async function slackPost(url, payload) {
+  if (!SLACK_RE.test(url)) return { ok: false, why: 'invalid_url' }; // only ever talk to hooks.slack.com
+  try {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    if (r.ok) return { ok: true };
+    let why = '';
+    try { why = clip(await r.text(), 60); } catch { /* no body */ }
+    return { ok: false, why: why || 'HTTP ' + r.status };
+  } catch { return { ok: false, why: 'network error' }; }
+}
+const slackNames = a => SLACK_KINDS.filter(([k]) => a.includes(k)).map(([, label]) => label.replace(/^\S+\s/, '')).join(', ') || 'nothing yet';
+function slackHello(env, a, test) {
+  const head = test ? '🧪 *SubZer0 test message* — this channel is connected.' : '✅ *SubZer0 alerts are connected to this channel.*';
+  return { text: test ? 'SubZer0 test message' : 'SubZer0 alerts are connected to this channel.', unfurl_links: false,
+    blocks: [{ type: 'section', text: { type: 'mrkdwn', text: `${head}\nAlerts sent here: *${slackNames(a)}*.\nChange them any time with /slack in <https://t.me/${BOT}|@${BOT}>.` } },
+      { type: 'context', elements: [{ type: 'mrkdwn', text: `<${env.SITE}|SubZer0> · what to patch first, ranked by real exploitation (CISA KEV, EPSS, public exploits)` }] }] };
+}
+async function slackView(env, chat, priv, fresh) {
+  const s = await getSlack(env, chat), who = priv ? '' : ' (admins)';
+  if (!s) {
+    return { text: ['💬 <b>Slack alerts</b> · not connected', '',
+      `Get SubZer0 alerts in a Slack channel${priv ? '' : ' for this team'}: patch now, new critical CVEs, early warnings, the daily brief and the weekly report — you pick.`, '',
+      `1. In Slack, add an <b>Incoming Webhook</b> for the channel (Slack app → Incoming Webhooks → Add New Webhook) and copy its URL.`,
+      `2. Send it here${who}: <code>/slack https://hooks.slack.com/services/…</code>`, '',
+      `<i>The URL is a secret: I delete the message that carries it and never show it again.${priv ? '' : ' Safer: send it to me in a DM and use the group only to look.'}</i>`].join('\n'),
+      markup: kb([[link('📖 How to get a webhook URL', SLACK_HELP, 'primary')], [cb('≡ Menu', 'm')]]) };
+  }
+  const on = k => s.a.includes(k);
+  return { text: [`💬 <b>Slack alerts</b> · connected ✓${fresh ? ' — a hello message is in your channel' : ''}`,
+    `Webhook <code>hooks.slack.com/…${esc(s.u.slice(-4))}</code>`, '',
+    s.a.length ? `Sending: <b>${esc(slackNames(s.a))}</b>.` : '⚠️ Nothing selected: tap an alert type to turn it on.',
+    `Tap to turn a type on or off${who}. Patch now and critical alerts follow the 6-hourly refresh, early warnings arrive within ~15 minutes.`].join('\n'),
+    markup: kb([...[0, 2, 4].map(i => SLACK_KINDS.slice(i, i + 2).map(([k, label]) => cb((on(k) ? '✓ ' : '') + label, 'K:' + k, on(k) ? 'success' : undefined))),
+      [cb('🧪 Send a test', 'K:test'), cb('🔌 Disconnect', 'K:off', 'danger')], [cb('≡ Menu', 'm')]]) };
+}
+async function slack(env, msg, arg, priv) {
+  const chat = msg.chat.id, a = String(arg || '').trim(), low = a.toLowerCase(), hook = SLACK_RE.test(a);
+  const hide = () => (msg.message_id ? tg(env, 'deleteMessage', { chat_id: chat, message_id: msg.message_id }) : null);
+  if (!priv && a && !(await isAdmin(env, chat, msg.from, msg.sender_chat))) {
+    if (hook) await hide();
+    return send(env, chat, { text: 'Only group admins can connect or change Slack alerts for this group.' });
+  }
+  if (!a) return send(env, chat, await slackView(env, chat, priv));
+  if (low === 'off' || low === 'stop' || low === 'disconnect') {
+    await env.KV.delete('s:' + chat);
+    return send(env, chat, { text: '💬 Slack disconnected. Nothing more is sent there.', markup: kb([[cb('💬 Slack alerts', 'k'), cb('≡ Menu', 'm')]]) });
+  }
+  if (!hook) {
+    if (/hooks\.slack\.com/i.test(a)) await hide();
+    return send(env, chat, { text: 'That is not a Slack incoming-webhook URL. It looks like <code>https://hooks.slack.com/services/T…/B…/…</code>.', markup: kb([[link('📖 How to get one', SLACK_HELP, 'primary')], [cb('💬 Slack alerts', 'k')]]) });
+  }
+  await hide(); // the URL is a secret: do not leave it in the chat
+  const old = await getSlack(env, chat), kinds = old ? old.a : SLACK_DEFAULT.slice();
+  const r = await slackPost(a, slackHello(env, kinds, false));
+  if (!r.ok) return send(env, chat, { text: `Slack did not accept that webhook (<code>${esc(r.why)}</code>). Copy the whole URL again from the Slack app and resend it.`, markup: kb([[link('📖 How to get one', SLACK_HELP, 'primary')]]) });
+  await env.KV.put('s:' + chat, JSON.stringify({ u: a, a: kinds, t: Date.now() }));
+  return send(env, chat, await slackView(env, chat, priv, true));
 }
 
 /* ---------- owner drafts -> channel (nothing is posted without the owner) ---------- */
@@ -603,7 +698,7 @@ async function send(env, chat, view) {
   const body = { chat_id: chat, text: view.text, parse_mode: 'HTML', link_preview_options: { is_disabled: true } };
   if (view.markup) body.reply_markup = view.markup;
   const r = await tg(env, 'sendMessage', body);
-  if (!r.ok && r.status === 403) { try { await env.KV.delete('w:' + chat); if (chat < 0) await env.KV.delete('g:' + chat); } catch { /* best effort */ } } // blocked / removed
+  if (!r.ok && r.status === 403) { try { await env.KV.delete('w:' + chat); await env.KV.delete('s:' + chat); if (chat < 0) await env.KV.delete('g:' + chat); } catch { /* best effort */ } } // blocked / removed
   return r;
 }
 
