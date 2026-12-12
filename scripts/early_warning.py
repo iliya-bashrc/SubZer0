@@ -660,6 +660,28 @@ def cve_org_status(cid: str) -> str:
 
 
 # ---------------------------------------------------------------- telegram
+def new_p0(doc: dict, prev: dict) -> list[dict]:
+    """Early warnings that just reached P0 (empty without a previous state, so a first run never floods)."""
+    if not prev:
+        return []
+    old_keys = {e.get("key") for e in prev.get("emerging") or [] if isinstance(e, dict)}
+    return [e for e in doc.get("emerging") or [] if e.get("key") not in old_keys and e.get("level") == "p0"]
+
+
+def slack_alerts(doc: dict, prev: dict) -> int:
+    """New P0 early warnings for Slack channels connected with /slack in the bot (alert type "ew")."""
+    events = new_p0(doc, prev)
+    if not events:
+        return 0
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import notify_slack
+        return notify_slack.deliver("ew", notify_slack.early_alert(events))
+    except Exception as exc:
+        print(f"early_warning: slack failed ({type(exc).__name__})", file=sys.stderr)
+        return 0
+
+
 def telegram_alerts(doc: dict, prev: dict) -> int:
     # Never posts to the channel: a new P0 early warning becomes a draft in the owner's DM (Post / Skip buttons).
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_ADMIN_ID", "").strip()
@@ -883,6 +905,7 @@ def main(argv: list[str] | None = None) -> int:
           f"{len(doc.get('emerging') or [])} early warnings; snapshot age {doc.get('snapshot_age_hours')}h")
     if args.notify and doc is not previous:
         telegram_alerts(doc, previous)
+        slack_alerts(doc, previous)
     return 0
 
 
