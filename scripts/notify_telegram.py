@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import digest  # noqa: E402
 import drafts  # noqa: E402
 import digest_cards as cards  # noqa: E402
+import notify_slack  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_ITEMS = 10
@@ -369,6 +370,17 @@ def send_watch_dms(new: list[list], ctx: dict, token: str, dry: bool, crit: list
           f"{sent} DMs sent, {queued} queued, {dropped} blocked removed")
 
 
+def send_slack(new: list[list], crit: list[list], ctx: dict, dry: bool) -> None:
+    """Slack channels connected with /slack in the bot: newly patch-now CVEs (p1) and newly published critical ones (crit)."""
+    try:
+        for kind, rows in (("p1", new), ("crit", sorted(crit, key=lambda r: float(r[3] or 0), reverse=True))):
+            if rows:
+                items = [(r[0], str(r[1]), reason(r, ctx) if kind == "p1" else "new critical", r[3]) for r in rows]
+                notify_slack.deliver(kind, notify_slack.cve_alert(kind, items), dry=dry)
+    except Exception as exc:  # Slack is a bonus; Telegram alerts must still go out
+        print(f"Slack skipped: {type(exc).__name__}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous", default="HEAD~1", help="git revision holding the previous snapshot")
@@ -408,11 +420,13 @@ def main() -> int:
         print(f"{len(everyone)} newly urgent, none worth a channel draft (KEV + CVSS 9+)")
         if not args.dry_run:
             send_watch_dms(everyone, ctx, token, dry=False, crit=crit, rows=rows)
+            send_slack(everyone, crit, ctx, dry=False)
         return 0
     if not new:
         print("Nothing newly urgent.")
         if args.sample <= 0:  # watchers who also want new critical CVEs, and today's daily summaries
             send_watch_dms([], ctx, token, dry=args.dry_run, crit=crit, rows=rows)
+            send_slack([], crit, ctx, dry=args.dry_run)
         return 0
 
     card = None
@@ -431,6 +445,7 @@ def main() -> int:
     if args.dry_run:
         if args.sample <= 0:
             send_watch_dms(everyone, ctx, token, dry=True, crit=crit, rows=rows)
+            send_slack(everyone, crit, ctx, dry=True)
         print(caption(new, ctx) if card else message(new, ctx))
         print(f"Banner: {card or 'not rendered'}")
         return 0
@@ -448,6 +463,7 @@ def main() -> int:
         print(f"Drafted {len(new)} CVEs for the owner" if ok else "Telegram rejected the draft")
     if args.sample <= 0:
         send_watch_dms(everyone, ctx, token, dry=False, crit=crit, rows=rows)
+        send_slack(everyone, crit, ctx, dry=False)
     return 0
 
 

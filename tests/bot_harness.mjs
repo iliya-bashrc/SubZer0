@@ -23,9 +23,13 @@ const cve = { id: 'CVE-2026-1000', title: 'WordPress bug', desc: 'A bug.', sever
 
 const vshardN = { v: 1, c: [['CVE-2026-2001', 'critical', 1, 1, 9.8, 'nginx heap overflow'], ['CVE-2026-2002', 'high', 3, 0, 7.5, 'nginx leak']],
   p: { 'f5|nginx': [[0, '', 1, '1.25.3', 0, ''], [1, '1.20.0', 1, '1.22.1', 1, ''], [1, '', 1, '', -1, '']] } };
-let calls = [], siteDown = false, tgStatus = 200;
+let calls = [], siteDown = false, tgStatus = 200, slackCalls = [];
 globalThis.fetch = async (url, opt = {}) => {
   url = String(url);
+  if (url.startsWith('https://hooks.slack.com/')) { // fake Slack: tokens ending in BAD are revoked
+    slackCalls.push({ url, body: JSON.parse(opt.body) });
+    return url.endsWith('BAD') ? new Response('no_service', { status: 404 }) : new Response('ok', { status: 200 });
+  }
   if (url.startsWith('https://api.telegram.org/')) {
     const method = url.split('/').pop(), body = JSON.parse(opt.body);
     calls.push({ method, body });
@@ -252,4 +256,78 @@ const sm = c.find(x => x.method === 'sendMessage' && x.body.chat_id === '@RootAc
 assert.equal(sm.body.text, 'Heads up\n\nEarly warning');
 assert.equal(sm.body.entities[0].offset, 10);
 delete env.CHANNEL_ID;
+
+// Slack: connect with a webhook (message with the secret deleted), toggle alert types, test, disconnect
+_test.hits.clear(); _test.admins.clear();
+// fake webhook, assembled at run time so no literal Slack-webhook-shaped string sits in the repo (secret scanning)
+const HOOK = 'https://hooks.slack.com/' + 'services/' + 'T0ABCDEF1/' + 'B0ABCDEF2/' + 'abcdefghijklmnopqrstuvwx';
+const sdm = (text, id = 70) => ({ message: { message_id: 900, chat: { id, type: 'private' }, from: { id }, text } });
+const stap = (data, id = 70) => tap(data, id);
+const leaks = cs => cs.some(x => JSON.stringify(x.body).includes('abcdefghijklmnopqrstuvwx'));
+c = await run(sdm('/slack'));
+assert.match(c[0].body.text, /Slack alerts<\/b> · not connected/);
+assert.ok(buttons(c[0]).some(x => x.url === 'https://api.slack.com/messaging/webhooks'));
+c = await run(sdm('/slack https://example.com/hook'));
+assert.match(c.at(-1).body.text, /not a Slack incoming-webhook URL/);
+assert.ok(!store.has('s:70'));
+slackCalls = [];
+c = await run(sdm('/slack ' + HOOK));
+assert.ok(c.some(x => x.method === 'deleteMessage' && x.body.message_id === 900));
+assert.equal(slackCalls.length, 1);
+assert.equal(slackCalls[0].url, HOOK);
+assert.match(slackCalls[0].body.text, /connected/);
+let sdoc = JSON.parse(store.get('s:70'));
+assert.deepEqual([sdoc.u, sdoc.a], [HOOK, ['p1', 'ew', 'weekly']]);
+assert.match(c.at(-1).body.text, /connected ✓/);
+assert.ok(!leaks(c.filter(x => x.method !== 'deleteMessage')), 'the webhook URL must never be echoed back');
+assert.ok(buttons(c.at(-1)).some(x => x.callback_data === 'K:p1' && x.text.startsWith('✓')));
+assert.ok(buttons(c.at(-1)).some(x => x.callback_data === 'K:crit' && !x.text.startsWith('✓')));
+c = await run(stap('K:crit'));
+assert.deepEqual(JSON.parse(store.get('s:70')).a, ['p1', 'ew', 'weekly', 'crit']);
+c = await run(stap('K:weekly'));
+assert.deepEqual(JSON.parse(store.get('s:70')).a, ['p1', 'ew', 'crit']);
+assert.equal(c.at(-1).method, 'editMessageText');
+slackCalls = [];
+c = await run(stap('K:test'));
+assert.equal(slackCalls.length, 1);
+assert.match(c[0].body.text, /Test message sent/);
+// a revoked webhook is refused and the working one is kept
+c = await run(sdm('/slack ' + HOOK.slice(0, -3) + 'BAD'));
+assert.match(c.at(-1).body.text, /did not accept/);
+assert.equal(JSON.parse(store.get('s:70')).u, HOOK);
+// /settings links to Slack; the view never shows the URL
+c = await run(sdm('/settings'));
+assert.ok(buttons(c[0]).some(x => x.callback_data === 'k'));
+c = await run(stap('k'));
+assert.ok(!leaks(c));
+c = await run(stap('K:off'));
+assert.ok(!store.has('s:70'));
+c = await run(stap('K:p1'));
+assert.match(c[0].body.text, /Connect Slack first/);
+await run(sdm('/slack ' + HOOK));
+c = await run(sdm('/slack off'));
+assert.ok(!store.has('s:70'));
+// groups: only admins connect or change it; a non-admin's URL is still deleted
+const sgm = (text, from = 2) => ({ message: { message_id: 901, chat: { id: -100, type: 'supergroup', title: 'Sec team' }, from: { id: from }, text } });
+const sgtap = (data, from = 2) => ({ callback_query: { id: 'q', data, from: { id: from }, message: { message_id: 5, chat: { id: -100, type: 'supergroup' }, text: 'x' } } });
+c = await run(sgm('/slack ' + HOOK));
+assert.match(c.at(-1).body.text, /Only group admins/);
+assert.ok(c.some(x => x.method === 'deleteMessage'));
+assert.ok(!store.has('s:-100'));
+c = await run(sgm('/slack')); // anyone can look
+assert.match(c[0].body.text, /not connected/);
+c = await run(sgm('/slack@SubZer0Robot ' + HOOK, 1));
+assert.ok(store.has('s:-100'));
+c = await run(sgtap('K:crit'));
+assert.match(c.at(-1).body.text, /Only group admins/);
+assert.deepEqual(JSON.parse(store.get('s:-100')).a, ['p1', 'ew', 'weekly']);
+c = await run(sgtap('K:crit', 1));
+assert.ok(JSON.parse(store.get('s:-100')).a.includes('crit'));
+c = await run(member('member', 'kicked')); // bot removed: Slack link forgotten too
+assert.ok(!store.has('s:-100'));
+c = await run(dm('/help', 71));
+assert.match(c[0].body.text, /\/slack/);
+c = await run(dm('/stats', 42));
+assert.match(c[0].body.text, /Slack channels: <b>0/);
+for (const x of buttons((await run(sdm('/slack ' + HOOK)))?.at(-1) || {})) if (x.callback_data) assert.ok(Buffer.byteLength(x.callback_data) <= 64);
 console.log('bot harness ok');

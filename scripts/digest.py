@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_site as bs  # noqa: E402
 import digest_cards as cards  # noqa: E402
 import drafts  # noqa: E402
+import notify_slack  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE_URL = bs.SITE_URL
@@ -129,7 +130,7 @@ def label(r: list, ctx: dict, n: int) -> str:
     return clip(name, n) if name else clip(r[1], n)
 
 
-def _line(r: list, ctx: dict, n: int = 70) -> str:
+def _tags(r: list, ctx: dict) -> list[str]:
     f = bs.facts(r, ctx)
     tags = []
     if f["c"]:
@@ -140,6 +141,11 @@ def _line(r: list, ctx: dict, n: int = 70) -> str:
         tags.append("public PoC")
     if f["active"] and not f["kev"]:
         tags.append("exploited")
+    return tags
+
+
+def _line(r: list, ctx: dict, n: int = 70) -> str:
+    tags = _tags(r, ctx)
     meta = f" <i>{html.escape(' · '.join(tags))}</i>" if tags else ""
     return (f'\u2022 <a href="{SITE_URL}cve/{r[0]}">{r[0]}</a>{meta}\n'
             f'   {html.escape(label(r, ctx, n))}')
@@ -329,6 +335,37 @@ def tg_result(method: str, token: str, fields: dict, photo: Path | None = None, 
         return None
 
 
+# ------------------------------------------------------------------ slack (channels connected with /slack in the bot)
+def slack_report(mode: str, d: dict, ctx: dict, early: list[str] | None = None, week: int | None = None) -> dict | None:
+    """The daily brief / weekly report for Slack channels connected with /slack (same data as the Telegram post)."""
+    def rows(items: list[list], n: int = 5) -> list[tuple[str, str, str]]:
+        return [(r[0], label(r, ctx, 70), " · ".join(_tags(r, ctx))) for r in items[:n]]
+    if mode == "daily":
+        if not d["kev"] and not d["p1"]:
+            return None
+        return notify_slack.digest_alert("daily", f"SubZer0 Daily · {_span(d)}",
+                                         f"{d['total']} new CVEs · {d['critical']} critical · {len(d['kev'])} added to CISA KEV",
+                                         [("\U0001F534 Actively exploited (CISA KEV)", rows(d["kev"], 4)), ("\U0001F3AF Patch now", rows(d["p1"], 4))],
+                                         ("Full patch-now list \u2192", f"{SITE_URL}research?view=p1"))
+    y, w, _ = datetime.now(timezone.utc).isocalendar()
+    wk = f"Week {week} \u00b7 " if week else ""
+    top = [r for r in d["top"] if r not in d["kev"]]
+    return notify_slack.digest_alert("weekly", f"SubZer0 Weekly · {wk}{_span(d)}",
+                                     f"{d['total']:,} new CVEs · {d['critical']} critical · {len(d['kev'])} added to KEV · {d['pocs']} with public exploits",
+                                     [("\U0001F534 Exploited this week", rows(d["kev"])), ("\U0001F3AF Top to patch", rows(top))],
+                                     ("\U0001F4C5 Read the full weekly recap \u2192", f"{SITE_URL}week/{y}-w{w:02d}"),
+                                     note=("\U0001F6A8 Early warnings: " + ", ".join(early[:4])) if early else "")
+
+
+def send_slack(mode: str, d: dict, ctx: dict, dry: bool, early: list[str] | None = None, week: int | None = None) -> None:
+    try:
+        payload = slack_report(mode, d, ctx, early, week)
+        if payload:
+            notify_slack.deliver(mode, payload, dry=dry)
+    except Exception as exc:  # Slack is a bonus; the Telegram post must still go out
+        print(f"digest: slack skipped ({type(exc).__name__})")
+
+
 # ------------------------------------------------------------------ ☀️ morning brief for groups
 MAX_GROUPS = 500
 
@@ -413,6 +450,8 @@ def main() -> int:
         if text is None:
             print("digest: quiet day, nothing to post")
             return 0
+        if not preview:  # Slack channels that asked for the daily brief (a --chat preview never goes there)
+            send_slack("daily", d, ctx, dry=args.dry_run)
         if dry:
             print(text)
             return 0
@@ -440,6 +479,8 @@ def main() -> int:
             if not dry:
                 ok_all &= tg_call("sendPhoto", token, {"chat_id": chat, "caption": f"Theme preview: {t}"}, photo=out)
         return 0 if ok_all else 1
+    if not preview:  # Slack channels that asked for the weekly report get it right away (no owner draft step)
+        send_slack("weekly", d, ctx, dry=args.dry_run, early=early, week=data["week"])
     buttons_ = week_buttons() if preview else drafts.draft_markup(week_buttons())
     theme, markup = card_html(data, args.theme)
     have_card = render_card(markup, card)

@@ -30,6 +30,7 @@ COMMANDS = [
     ("list", "Show your watchlist"),
     ("settings", "Alerts: critical too? instant or daily?"),
     ("daily", "Groups: morning brief on/off"),
+    ("slack", "Send alerts to a Slack channel"),
     ("help", "How to use SubZer0 Sentinel"),
 ]
 
