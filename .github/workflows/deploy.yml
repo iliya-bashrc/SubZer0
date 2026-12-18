@@ -45,6 +45,9 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
+          # Slack channels that asked for early warnings (s:<chat> in the bot's KV, set with /slack; dead webhooks are removed)
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: python3 scripts/early_warning.py --site _site --budget-seconds 240 --notify || echo "live layer skipped"
 
       - name: Sign the manifest (Ed25519; skipped if the secret is not set)
