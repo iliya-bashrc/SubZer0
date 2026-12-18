@@ -180,6 +180,7 @@ flowchart LR
 - **Telegram (owner-approved)** — automation never posts to the channel by itself. Very serious CVEs (CISA KEV + CVSS 9+), P0 early warnings and the Saturday weekly card arrive as drafts in the owner's DM (`TELEGRAM_ADMIN_ID`) with 📤 *Post to channel* / ✕ *Skip*; replying to a draft with a note posts it with the note on top. The daily brief goes only to groups that asked for it.
 - **Telegram bot** — [@SubZer0Robot](https://t.me/SubZer0Robot) runs on a Cloudflare Worker (`worker/bot.js`): `/cve <id>`, `/top`, and `/watch <product>` for a DM when that product gets a *patch now* CVE. It reads the same published files (`api/cve/<id>.json`, `api/latest.json`), so it never disagrees with the site.
 - **Bot in groups** — add [@SubZer0Robot](https://t.me/SubZer0Robot?startgroup=brief) to a team group: admins send `/daily on` for a ☀️ morning brief (the daily channel post, forwarded ~10:00 Tehran, skipped on quiet days) and `/watch <product>` for a shared group watchlist. Everyone can use `/top`, `/check`, `/cve`.
+- **Slack alerts** — send [@SubZer0Robot](https://t.me/SubZer0Robot?start=slack) `/slack <incoming-webhook URL>` (in a DM, or in a group as an admin) and pick what goes to that Slack channel: 🎯 *patch now*, 🔴 *new critical*, 🚨 *early warnings*, ☀️ *daily brief*, 📊 *weekly report*. The bot tests the webhook, deletes the message that carried it and never shows it again; `/slack` changes the types, sends a test or disconnects. Delivery runs in the same jobs as the Telegram alerts (`scripts/notify_slack.py`); a webhook Slack reports as revoked is dropped and you get a DM.
 - **Offline** — a service worker keeps the app shell and the last verified snapshot.
 - **Privacy** — no cookies, no accounts. Anonymous page counts via GoatCounter (page path only, never search terms).
 
@@ -222,6 +223,7 @@ python -m unittest discover -s tests                         # tests
 │   ├── seo_pages.py          one crawlable page per CVE + sitemap.xml
 │   ├── early_warning.py      live layer (live/early.json) between snapshots
 │   ├── notify_telegram.py    posts newly urgent CVEs, DMs bot watchlists
+│   ├── notify_slack.py       Slack delivery for channels connected with /slack
 │   ├── digest.py             daily digest post + banner (digest_cards.py)
 │   ├── deploy_bot.py         uploads worker/bot.js to Cloudflare + sets the webhook
 │   └── verify_pages.py       checks the live site serves the exact files
